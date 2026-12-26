@@ -28,6 +28,7 @@ class MainActivity : FlutterActivity() {
                             putExtra("altitude", call.argument<Double>("altitude") ?: 0.0)
                             putExtra("speed", (call.argument<Double>("speed") ?: 0.0).toFloat())
                             putExtra("bearing", (call.argument<Double>("bearing") ?: 0.0).toFloat())
+                            putExtra("jitter", call.argument<Double>("jitter") ?: 0.0)
                         }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             startForegroundService(intent)
@@ -64,6 +65,25 @@ class MainActivity : FlutterActivity() {
                                     Uri.parse("package:$packageName")
                                 )
                             )
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "launchApp" -> {
+                        val pkg = call.argument<String>("package") ?: ""
+                        val launch = packageManager.getLaunchIntentForPackage(pkg)
+                        if (launch != null) {
+                            startActivity(launch)
+                            result.success(true)
+                        } else {
+                            result.success(false)
+                        }
+                    }
+                    "openUrl" -> {
+                        val url = call.argument<String>("url") ?: ""
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
                             result.success(true)
                         } catch (e: Exception) {
                             result.success(false)

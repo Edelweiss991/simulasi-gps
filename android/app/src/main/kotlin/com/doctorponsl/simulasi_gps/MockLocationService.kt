@@ -42,6 +42,7 @@ class MockLocationService : Service() {
     private var altitude = 0.0
     private var speed = 0f
     private var bearing = 0f
+    private var jitterMeters = 0.0
 
     private val providers: List<String>
         get() = if (useFused) ALL_PROVIDERS
@@ -67,6 +68,7 @@ class MockLocationService : Service() {
                 altitude = intent.getDoubleExtra("altitude", 0.0)
                 speed = intent.getFloatExtra("speed", 0f)
                 bearing = intent.getFloatExtra("bearing", 0f)
+                jitterMeters = intent.getDoubleExtra("jitter", 0.0)
                 startForeground(1, buildNotification())
                 setupProviders()
                 if (!running) {
@@ -117,9 +119,18 @@ class MockLocationService : Service() {
     private fun pushLocation() {
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         for (provider in providers) {
+            var jLat = lat
+            var jLng = lng
+            if (jitterMeters > 0) {
+                val r = jitterMeters * Math.sqrt(Math.random())
+                val theta = Math.random() * 2 * Math.PI
+                jLat += (r * Math.cos(theta)) / 111320.0
+                jLng += (r * Math.sin(theta)) /
+                    (111320.0 * Math.cos(Math.toRadians(lat)))
+            }
             val loc = Location(provider).apply {
-                latitude = lat
-                longitude = lng
+                latitude = jLat
+                longitude = jLng
                 altitude = this@MockLocationService.altitude
                 accuracy = this@MockLocationService.accuracy
                 bearing = this@MockLocationService.bearing

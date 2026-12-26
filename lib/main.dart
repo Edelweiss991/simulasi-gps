@@ -1,5 +1,7 @@
 import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -26,6 +28,12 @@ class SimulasiGpsApp extends StatelessWidget {
         colorScheme: ColorScheme.fromSeed(seedColor: _navy),
         useMaterial3: true,
       ),
+      darkTheme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+            seedColor: _navy, brightness: Brightness.dark),
+        useMaterial3: true,
+      ),
+      themeMode: ThemeMode.system,
       home: const HomePage(),
     );
   }
@@ -81,6 +89,18 @@ class _HomePageState extends State<HomePage> {
   double _altitude = 0;
   double _speed = 0;
   double _bearing = 0;
+  bool _jitter = false;
+  double _jitterRadius = 8;
+  // Rute / waypoint
+  bool _routeMode = false;
+  final List<LatLng> _waypoints = [];
+  bool _routePlaying = false;
+  double _routeSpeedKmh = 30;
+  Timer? _routeTimer;
+  // Pencarian alamat
+  final _searchCtrl = TextEditingController();
+  List<Map<String, dynamic>> _searchResults = [];
+  bool _searching = false;
 
   static const _mapTypes = <String, String>{
     'standar': 'Standar',
@@ -142,6 +162,9 @@ class _HomePageState extends State<HomePage> {
       _altitude = prefs.getDouble('altitude') ?? 0;
       _speed = prefs.getDouble('speed') ?? 0;
       _bearing = prefs.getDouble('bearing') ?? 0;
+      _jitter = prefs.getBool('jitter') ?? false;
+      _jitterRadius = prefs.getDouble('jitterRadius') ?? 8;
+      _routeSpeedKmh = prefs.getDouble('routeSpeedKmh') ?? 30;
     });
   }
 
@@ -160,6 +183,9 @@ class _HomePageState extends State<HomePage> {
     await prefs.setDouble('altitude', _altitude);
     await prefs.setDouble('speed', _speed);
     await prefs.setDouble('bearing', _bearing);
+    await prefs.setBool('jitter', _jitter);
+    await prefs.setDouble('jitterRadius', _jitterRadius);
+    await prefs.setDouble('routeSpeedKmh', _routeSpeedKmh);
   }
 
   Future<void> _goToRealLocation() async {
@@ -237,6 +263,7 @@ class _HomePageState extends State<HomePage> {
         'altitude': _manual ? _altitude : 0.0,
         'speed': _manual ? _speed : 0.0,
         'bearing': _manual ? _bearing : 0.0,
+        'jitter': _jitter ? _jitterRadius : 0.0,
       });
       setState(() {
         _playing = true;
@@ -249,6 +276,8 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _stop() async {
+    _routeTimer?.cancel();
+    _routePlaying = false;
     await _channel.invokeMethod('stopMock');
     setState(() => _playing = false);
     _toast('Simulasi lokasi berhenti');
@@ -262,6 +291,137 @@ class _HomePageState extends State<HomePage> {
   void _toast(String msg) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _searchPlace(String query) async {
+    if (query.trim().isEmpty) return;
+    setState(() => _searching = true);
+    try {
+      final client = HttpClient();
+      final uri = Uri.parse(
+          'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&accept-language=id&q=${Uri.encodeQueryComponent(query)}');
+      final req = await client.getUrl(uri);
+      req.headers
+          .set('User-Agent', 'SimulasiGPS/1.0 (com.doctorponsl.simulasi_gps)');
+      final resp = await req.close().timeout(const Duration(seconds: 10));
+      final body = await resp.transform(utf8.decoder).join();
+      client.close();
+      final list = (jsonDecode(body) as List).cast<Map<String, dynamic>>();
+      setState(() => _searchResults = list);
+      if (list.isEmpty) _toast('Tempat tidak ditemukan');
+    } catch (_) {
+      _toast('Pencarian gagal, cek koneksi');
+    } finally {
+      if (mounted) setState(() => _searching = false);
+    }
+  }
+
+  double _distanceMeters(LatLng a, LatLng b) {
+    const r = 6371000.0;
+    final dLat = (b.latitude - a.latitude) * pi / 180;
+    final dLng = (b.longitude - a.longitude) * pi / 180;
+    final h = sin(dLat / 2) * sin(dLat / 2) +
+        cos(a.latitude * pi / 180) *
+            cos(b.latitude * pi / 180) *
+            sin(dLng / 2) *
+            sin(dLng / 2);
+    return 2 * r * asin(sqrt(h));
+  }
+
+  void _playRoute() {
+    if (_waypoints.length < 2) {
+      _toast('Tandai minimal 2 titik rute dulu');
+      return;
+    }
+    _routeTimer?.cancel();
+    var segment = 0;
+    var travelled = 0.0;
+    final speedMs = _routeSpeedKmh * 1000 / 3600;
+    setState(() {
+      _routePlaying = true;
+      _picked = _waypoints.first;
+    });
+    _play(_waypoints.first);
+    _routeTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (segment >= _waypoints.length - 1) {
+        timer.cancel();
+        setState(() => _routePlaying = false);
+        _toast('Rute selesai');
+        return;
+      }
+      final a = _waypoints[segment];
+      final b = _waypoints[segment + 1];
+      final segLen = _distanceMeters(a, b);
+      travelled += speedMs;
+      if (travelled >= segLen) {
+        segment++;
+        travelled = 0;
+        if (segment < _waypoints.length) {
+          setState(() => _picked = _waypoints[segment]);
+          _play(_waypoints[segment]);
+          _animatedMove(_waypoints[segment], _map.camera.zoom);
+        }
+        return;
+      }
+      final t = segLen == 0 ? 1.0 : travelled / segLen;
+      final pos = LatLng(
+        a.latitude + (b.latitude - a.latitude) * t,
+        a.longitude + (b.longitude - a.longitude) * t,
+      );
+      setState(() => _picked = pos);
+      _play(pos);
+    });
+  }
+
+  void _showPointMenu(LatLng point) {
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(20, 16, 20, 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+                '${point.latitude.toStringAsFixed(7)}, ${point.longitude.toStringAsFixed(7)}',
+                style: const TextStyle(
+                    fontWeight: FontWeight.bold, fontSize: 16)),
+            const SizedBox(height: 14),
+            ListTile(
+              leading: const Icon(Icons.copy, color: _navy),
+              title: const Text('Salin koordinat'),
+              onTap: () {
+                Clipboard.setData(ClipboardData(
+                    text:
+                        '${point.latitude.toStringAsFixed(7)}, ${point.longitude.toStringAsFixed(7)}'));
+                Navigator.pop(ctx);
+                _toast('Koordinat tersalin');
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.map, color: _navy),
+              title: const Text('Buka di Google Maps'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _channel.invokeMethod('openUrl', {
+                  'url':
+                      'https://www.google.com/maps/search/?api=1&query=${point.latitude},${point.longitude}'
+                });
+              },
+            ),
+            ListTile(
+              leading: const Icon(Icons.play_arrow, color: _navy),
+              title: const Text('Simulasi di titik ini'),
+              onTap: () {
+                Navigator.pop(ctx);
+                _showLocationInfo(point);
+              },
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   void _showLocationInfo(LatLng point,
@@ -509,6 +669,25 @@ class _HomePageState extends State<HomePage> {
                           (v) => setSheet(() => _bearing = v)),
                     ],
                   ),
+                ),
+              _setupRow(
+                  Icons.gps_fixed,
+                  'Goyangan Alami',
+                  'Titik bergeser acak beberapa meter seperti GPS asli, tidak diam membeku.',
+                  _jitter, (v) {
+                setSheet(() => _jitter = v);
+                setState(() {});
+              }),
+              if (_jitter)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFE8E8EE),
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: _manualField('Radius goyangan (m)', _jitterRadius,
+                      (v) => setSheet(() => _jitterRadius = v)),
                 ),
               Container(
                 margin: const EdgeInsets.only(bottom: 12),
@@ -761,9 +940,14 @@ class _HomePageState extends State<HomePage> {
               initialCenter: _center,
               initialZoom: 16,
               onTap: (_, point) {
+                if (_routeMode) {
+                  setState(() => _waypoints.add(point));
+                  return;
+                }
                 setState(() => _picked = point);
                 _showLocationInfo(point);
               },
+              onLongPress: (_, point) => _showPointMenu(point),
               onPositionChanged: (camera, _) {
                 _center = camera.center;
               },
@@ -817,6 +1001,30 @@ class _HomePageState extends State<HomePage> {
                     ),
                   ),
                 ]),
+              if (_waypoints.length >= 2)
+                PolylineLayer(polylines: [
+                  Polyline(
+                      points: _waypoints,
+                      strokeWidth: 4,
+                      color: Colors.deepPurple),
+                ]),
+              if (_waypoints.isNotEmpty)
+                MarkerLayer(markers: [
+                  for (var i = 0; i < _waypoints.length; i++)
+                    Marker(
+                      point: _waypoints[i],
+                      width: 30,
+                      height: 30,
+                      child: CircleAvatar(
+                        backgroundColor: Colors.deepPurple,
+                        child: Text('${i + 1}',
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 13,
+                                fontWeight: FontWeight.bold)),
+                      ),
+                    ),
+                ]),
               if (_picked != null)
                 MarkerLayer(markers: [
                   Marker(
@@ -846,6 +1054,89 @@ class _HomePageState extends State<HomePage> {
               ),
             ),
           ),
+          // Pencarian alamat
+          Positioned(
+            top: 44,
+            left: 150,
+            right: 76,
+            child: Column(
+              children: [
+                Material(
+                  elevation: 4,
+                  borderRadius: BorderRadius.circular(28),
+                  child: TextField(
+                    controller: _searchCtrl,
+                    textInputAction: TextInputAction.search,
+                    onSubmitted: _searchPlace,
+                    decoration: InputDecoration(
+                      hintText: 'Cari alamat / tempat…',
+                      prefixIcon: _searching
+                          ? const Padding(
+                              padding: EdgeInsets.all(12),
+                              child: SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child:
+                                      CircularProgressIndicator(strokeWidth: 2)))
+                          : const Icon(Icons.search),
+                      suffixIcon: IconButton(
+                        icon: const Icon(Icons.clear),
+                        onPressed: () => setState(() {
+                          _searchCtrl.clear();
+                          _searchResults = [];
+                        }),
+                      ),
+                      filled: true,
+                      fillColor: Theme.of(context).colorScheme.surface,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(28),
+                        borderSide: BorderSide.none,
+                      ),
+                      contentPadding: EdgeInsets.zero,
+                    ),
+                  ),
+                ),
+                if (_searchResults.isNotEmpty)
+                  Container(
+                    margin: const EdgeInsets.only(top: 8),
+                    decoration: BoxDecoration(
+                      color: Theme.of(context).colorScheme.surface,
+                      borderRadius: BorderRadius.circular(16),
+                      boxShadow: const [
+                        BoxShadow(color: Colors.black26, blurRadius: 6)
+                      ],
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final r in _searchResults)
+                          ListTile(
+                            dense: true,
+                            leading: const Icon(Icons.place, color: _navy),
+                            title: Text(r['display_name'] as String? ?? '',
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(fontSize: 13)),
+                            onTap: () {
+                              final lat =
+                                  double.parse(r['lat'] as String);
+                              final lng =
+                                  double.parse(r['lon'] as String);
+                              final point = LatLng(lat, lng);
+                              setState(() {
+                                _searchResults = [];
+                                _picked = point;
+                              });
+                              _animatedMove(point, 16);
+                              _showLocationInfo(point);
+                            },
+                          ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
           // Tombol kanan
           Positioned(
             right: 14,
@@ -859,9 +1150,91 @@ class _HomePageState extends State<HomePage> {
                 _roundButton(Icons.history, () => _showList(favorites: false)),
                 const SizedBox(height: 12),
                 _roundButton(Icons.my_location, _goToRealLocation),
+                const SizedBox(height: 12),
+                Material(
+                  color: _routeMode ? Colors.deepPurple : _navy,
+                  shape: const CircleBorder(),
+                  elevation: 4,
+                  child: InkWell(
+                    customBorder: const CircleBorder(),
+                    onTap: () => setState(() => _routeMode = !_routeMode),
+                    child: const Padding(
+                      padding: EdgeInsets.all(13),
+                      child: Icon(Icons.route, color: Colors.white, size: 24),
+                    ),
+                  ),
+                ),
               ],
             ),
           ),
+          // Panel rute
+          if (_routeMode)
+            Positioned(
+              left: 14,
+              right: 14,
+              bottom: 128,
+              child: Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Colors.deepPurple,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                        'Mode Rute: ketuk peta untuk menambah titik (${_waypoints.length} titik)',
+                        style: const TextStyle(
+                            color: Colors.white, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        const Text('Kecepatan',
+                            style: TextStyle(color: Colors.white)),
+                        Expanded(
+                          child: Slider(
+                            value: _routeSpeedKmh,
+                            min: 5,
+                            max: 80,
+                            divisions: 15,
+                            activeColor: Colors.white,
+                            onChanged: (v) =>
+                                setState(() => _routeSpeedKmh = v),
+                            onChangeEnd: (_) => _save(),
+                          ),
+                        ),
+                        Text('${_routeSpeedKmh.round()} km/jam',
+                            style: const TextStyle(color: Colors.white)),
+                      ],
+                    ),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: ElevatedButton.icon(
+                            onPressed: _routePlaying ? _stop : _playRoute,
+                            icon: Icon(
+                                _routePlaying ? Icons.stop : Icons.play_arrow),
+                            label: Text(_routePlaying
+                                ? 'Berhenti'
+                                : 'Jalankan Rute'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: OutlinedButton.icon(
+                            onPressed: () =>
+                                setState(() => _waypoints.clear()),
+                            icon: const Icon(Icons.delete, color: Colors.white),
+                            label: const Text('Hapus Titik',
+                                style: TextStyle(color: Colors.white)),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
           // Panel bawah
           Positioned(
             left: 0,
@@ -903,6 +1276,16 @@ class _HomePageState extends State<HomePage> {
                                   'Long ${_picked!.longitude.toStringAsFixed(6)}',
                           style: const TextStyle(color: Colors.white60),
                         ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            _shortcut('GoPartner', 'com.gojek.partner'),
+                            const SizedBox(width: 8),
+                            _shortcut('Grab Driver', 'com.grabtaxi.driver2'),
+                            const SizedBox(width: 8),
+                            _shortcut('ShopeeFood', 'com.shopee.foody.driver'),
+                          ],
+                        ),
                       ],
                     ),
                   ),
@@ -912,6 +1295,23 @@ class _HomePageState extends State<HomePage> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _shortcut(String label, String package) {
+    return OutlinedButton(
+      onPressed: () async {
+        final ok = await _channel
+            .invokeMethod<bool>('launchApp', {'package': package});
+        if (ok != true) _toast('$label tidak terpasang di HP ini');
+      },
+      style: OutlinedButton.styleFrom(
+        foregroundColor: Colors.white,
+        side: const BorderSide(color: Colors.white38),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      ),
+      child: Text(label, style: const TextStyle(fontSize: 12)),
     );
   }
 
