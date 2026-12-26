@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:crypto/crypto.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -34,10 +35,77 @@ class SimulasiGpsApp extends StatelessWidget {
         useMaterial3: true,
       ),
       themeMode: ThemeMode.system,
-      home: const HomePage(),
+      home: const ActivationGate(),
     );
   }
 }
+
+
+// ---------- Aktivasi ----------
+const _b32 = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const _secretObf = <int>[198, 100, 115, 198, 123, 168, 185, 114, 122, 236, 151, 232, 189, 25, 113, 107, 204, 201, 34, 166, 185, 104, 119, 21, 140, 159, 39, 133, 218, 18, 10, 32];
+
+List<int> _secret() => _secretObf.map((b) => b ^ 0x5A).toList();
+
+String _base32(List<int> bytes, int chars) {
+  var bits = 0, value = 0;
+  final out = StringBuffer();
+  for (final b in bytes) {
+    value = (value << 8) | b;
+    bits += 8;
+    while (bits >= 5 && out.length < chars) {
+      bits -= 5;
+      out.write(_b32[(value >> bits) & 31]);
+    }
+    if (out.length >= chars) break;
+  }
+  return out.toString();
+}
+
+String deviceIdFromAndroidId(String androidId) {
+  final digest = sha256.convert(utf8.encode('sgps-device|$androidId')).bytes;
+  final raw = _base32(digest, 12);
+  return 'SGPS-${raw.substring(0, 4)}-${raw.substring(4, 8)}-${raw.substring(8, 12)}';
+}
+
+/// Kode: 4 char masa aktif (hari sejak epoch, base32; ZZZZ = seumur hidup)
+/// + 16 char HMAC. Total 20 char, grup 4.
+String expectedCode(String deviceId, int expiryDay) {
+  final mac = Hmac(sha256, _secret());
+  final digest = mac.convert(utf8.encode('$deviceId|$expiryDay')).bytes;
+  final hash = _base32(digest, 16);
+  var exp = '';
+  var v = expiryDay;
+  for (var i = 0; i < 4; i++) {
+    exp = _b32[v % 32] + exp;
+    v ~/= 32;
+  }
+  final raw = exp + hash;
+  return [
+    raw.substring(0, 4),
+    raw.substring(4, 8),
+    raw.substring(8, 12),
+    raw.substring(12, 16),
+    raw.substring(16, 20),
+  ].join('-');
+}
+
+/// Mengembalikan hari kedaluwarsa bila kode valid, null bila tidak.
+int? validateCode(String deviceId, String code) {
+  final clean = code.toUpperCase().replaceAll(RegExp(r'[^A-Z0-9]'), '');
+  if (clean.length != 20) return null;
+  var expiryDay = 0;
+  for (var i = 0; i < 4; i++) {
+    final idx = _b32.indexOf(clean[i]);
+    if (idx < 0) return null;
+    expiryDay = expiryDay * 32 + idx;
+  }
+  final expected = expectedCode(deviceId, expiryDay).replaceAll('-', '');
+  if (expected != clean) return null;
+  return expiryDay;
+}
+
+const lifetimeDay = 1048575; // 32^4 - 1
 
 class SavedLocation {
   String name;
@@ -60,6 +128,169 @@ class SavedLocation {
         lng: (j['lng'] as num).toDouble(),
         date: j['date'] == null ? null : DateTime.tryParse(j['date'] as String),
       );
+}
+
+
+class ActivationGate extends StatefulWidget {
+  const ActivationGate({super.key});
+  @override
+  State<ActivationGate> createState() => _ActivationGateState();
+}
+
+class _ActivationGateState extends State<ActivationGate> {
+  bool? _active;
+  String _deviceId = '';
+  final _codeCtrl = TextEditingController();
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _check();
+  }
+
+  Future<void> _check() async {
+    var androidId = 'unknown';
+    try {
+      androidId =
+          await _channel.invokeMethod<String>('getAndroidId') ?? 'unknown';
+    } catch (_) {}
+    _deviceId = deviceIdFromAndroidId(androidId);
+    final prefs = await SharedPreferences.getInstance();
+    final code = prefs.getString('activationCode') ?? '';
+    final expiry = validateCode(_deviceId, code);
+    final today = DateTime.now().millisecondsSinceEpoch ~/ 86400000;
+    setState(() => _active = expiry != null && expiry >= today);
+  }
+
+  Future<void> _activate() async {
+    final expiry = validateCode(_deviceId, _codeCtrl.text);
+    final today = DateTime.now().millisecondsSinceEpoch ~/ 86400000;
+    if (expiry == null) {
+      setState(() => _error = 'Kode tidak valid untuk perangkat ini');
+      return;
+    }
+    if (expiry < today) {
+      setState(() => _error = 'Kode sudah kedaluwarsa');
+      return;
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+        'activationCode', _codeCtrl.text.toUpperCase().trim());
+    setState(() => _active = true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_active == null) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
+    if (_active!) return const HomePage();
+    return Scaffold(
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            children: [
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(vertical: 18),
+                decoration: BoxDecoration(
+                  color: _navy,
+                  borderRadius: BorderRadius.circular(28),
+                ),
+                child: const Text('∞ Aktivasi ∞',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 22)),
+              ),
+              const SizedBox(height: 36),
+              const Icon(Icons.location_on, color: Colors.redAccent, size: 110),
+              const SizedBox(height: 16),
+              const Text('Simulasi GPS',
+                  style: TextStyle(
+                      color: _navy,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 26)),
+              const SizedBox(height: 6),
+              const Text(
+                  'Masukkan kode aktivasi untuk membuka semua fitur',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.black54)),
+              const SizedBox(height: 28),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(20),
+                decoration: BoxDecoration(
+                  color: _navy,
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                child: Column(
+                  children: [
+                    const Text('Device ID kamu:',
+                        style: TextStyle(color: Colors.white70)),
+                    const SizedBox(height: 6),
+                    Text(_deviceId,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 20)),
+                    const SizedBox(height: 12),
+                    ElevatedButton(
+                      onPressed: () {
+                        Clipboard.setData(ClipboardData(text: _deviceId));
+                        ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                                content: Text('Device ID tersalin')));
+                      },
+                      child: const Text('SALIN'),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                  'Kirim Device ID ini ke penjual untuk mendapat kode',
+                  style: TextStyle(color: Colors.black54, fontSize: 13)),
+              const SizedBox(height: 24),
+              TextField(
+                controller: _codeCtrl,
+                textAlign: TextAlign.center,
+                textCapitalization: TextCapitalization.characters,
+                style: const TextStyle(
+                    fontSize: 18, fontWeight: FontWeight.bold),
+                decoration: InputDecoration(
+                  hintText: 'XXXX-XXXX-XXXX-XXXX-XXXX',
+                  errorText: _error,
+                  border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(20)),
+                ),
+              ),
+              const SizedBox(height: 18),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton(
+                  onPressed: _activate,
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: _navy,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 18),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(20)),
+                  ),
+                  child: const Text('AKTIVASI',
+                      style: TextStyle(
+                          fontWeight: FontWeight.bold, fontSize: 17)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class HomePage extends StatefulWidget {

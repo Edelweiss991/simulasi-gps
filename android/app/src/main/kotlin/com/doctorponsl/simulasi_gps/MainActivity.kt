@@ -89,6 +89,12 @@ class MainActivity : FlutterActivity() {
                             result.success(false)
                         }
                     }
+                    "getAndroidId" -> {
+                        val id = Settings.Secure.getString(
+                            contentResolver, Settings.Secure.ANDROID_ID
+                        ) ?: ""
+                        result.success(id)
+                    }
                     "openDeveloperOptions" -> {
                         try {
                             startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
