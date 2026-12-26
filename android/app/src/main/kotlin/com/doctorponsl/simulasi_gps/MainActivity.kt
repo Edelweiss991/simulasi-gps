@@ -2,6 +2,7 @@ package com.doctorponsl.simulasi_gps
 
 import android.content.Intent
 import android.os.Build
+import android.net.Uri
 import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -22,6 +23,11 @@ class MainActivity : FlutterActivity() {
                             action = MockLocationService.ACTION_START
                             putExtra("lat", lat)
                             putExtra("lng", lng)
+                            putExtra("fused", call.argument<Boolean>("fused") ?: true)
+                            putExtra("accuracy", (call.argument<Double>("accuracy") ?: 3.0).toFloat())
+                            putExtra("altitude", call.argument<Double>("altitude") ?: 0.0)
+                            putExtra("speed", (call.argument<Double>("speed") ?: 0.0).toFloat())
+                            putExtra("bearing", (call.argument<Double>("bearing") ?: 0.0).toFloat())
                         }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             startForegroundService(intent)
@@ -36,6 +42,32 @@ class MainActivity : FlutterActivity() {
                         }
                         startService(intent)
                         result.success(true)
+                    }
+                    "showFloating" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                            !Settings.canDrawOverlays(this)) {
+                            result.success(false)
+                        } else {
+                            startService(Intent(this, FloatingWindowService::class.java))
+                            result.success(true)
+                        }
+                    }
+                    "hideFloating" -> {
+                        stopService(Intent(this, FloatingWindowService::class.java))
+                        result.success(true)
+                    }
+                    "openOverlaySettings" -> {
+                        try {
+                            startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:$packageName")
+                                )
+                            )
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
                     }
                     "openDeveloperOptions" -> {
                         try {

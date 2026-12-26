@@ -26,7 +26,7 @@ class MockLocationService : Service() {
         const val ACTION_START = "START"
         const val ACTION_STOP = "STOP"
         private const val CHANNEL_ID = "simulasi_gps"
-        private val PROVIDERS = listOf(
+        private val ALL_PROVIDERS = listOf(
             LocationManager.GPS_PROVIDER,
             LocationManager.NETWORK_PROVIDER,
             LocationManager.FUSED_PROVIDER
@@ -37,6 +37,15 @@ class MockLocationService : Service() {
     private var lat = 0.0
     private var lng = 0.0
     private var running = false
+    private var useFused = true
+    private var accuracy = 3f
+    private var altitude = 0.0
+    private var speed = 0f
+    private var bearing = 0f
+
+    private val providers: List<String>
+        get() = if (useFused) ALL_PROVIDERS
+        else listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -53,6 +62,11 @@ class MockLocationService : Service() {
             ACTION_START -> {
                 lat = intent.getDoubleExtra("lat", 0.0)
                 lng = intent.getDoubleExtra("lng", 0.0)
+                useFused = intent.getBooleanExtra("fused", true)
+                accuracy = intent.getFloatExtra("accuracy", 3f)
+                altitude = intent.getDoubleExtra("altitude", 0.0)
+                speed = intent.getFloatExtra("speed", 0f)
+                bearing = intent.getFloatExtra("bearing", 0f)
                 startForeground(1, buildNotification())
                 setupProviders()
                 if (!running) {
@@ -73,7 +87,7 @@ class MockLocationService : Service() {
 
     private fun setupProviders() {
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        for (provider in PROVIDERS) {
+        for (provider in providers) {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     lm.addTestProvider(
@@ -102,14 +116,14 @@ class MockLocationService : Service() {
 
     private fun pushLocation() {
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        for (provider in PROVIDERS) {
+        for (provider in providers) {
             val loc = Location(provider).apply {
                 latitude = lat
                 longitude = lng
-                altitude = 0.0
-                accuracy = 3f
-                bearing = 0f
-                speed = 0f
+                altitude = this@MockLocationService.altitude
+                accuracy = this@MockLocationService.accuracy
+                bearing = this@MockLocationService.bearing
+                speed = this@MockLocationService.speed
                 time = System.currentTimeMillis()
                 elapsedRealtimeNanos = SystemClock.elapsedRealtimeNanos()
             }
@@ -122,7 +136,7 @@ class MockLocationService : Service() {
 
     private fun removeProviders() {
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
-        for (provider in PROVIDERS) {
+        for (provider in ALL_PROVIDERS) {
             try {
                 lm.setTestProviderEnabled(provider, false)
                 lm.removeTestProvider(provider)

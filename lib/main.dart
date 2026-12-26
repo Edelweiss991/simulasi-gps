@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -64,6 +65,7 @@ class _HomePageState extends State<HomePage> {
   final _map = MapController();
   LatLng _center = const LatLng(-6.3442199, 106.7360003);
   LatLng? _picked;
+  LatLng? _realPos;
   bool _playing = false;
   List<SavedLocation> _favorites = [];
   List<SavedLocation> _history = [];
@@ -74,6 +76,11 @@ class _HomePageState extends State<HomePage> {
   bool _markerNearby = false;
   bool _manual = false;
   String _mapType = 'standar';
+  // Manual Setup params
+  double _accuracy = 3;
+  double _altitude = 0;
+  double _speed = 0;
+  double _bearing = 0;
 
   static const _mapTypes = <String, String>{
     'standar': 'Standar',
@@ -81,6 +88,9 @@ class _HomePageState extends State<HomePage> {
     'hybrid': 'Hybrid',
     'gelap': 'Gelap',
     'terrain': 'Terrain',
+    'google': 'Google Maps',
+    'googleSatelit': 'Google Satelit',
+    'googleHybrid': 'Google Hybrid',
   };
 
   String get _tileUrl {
@@ -92,6 +102,12 @@ class _HomePageState extends State<HomePage> {
         return 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}';
       case 'terrain':
         return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}';
+      case 'google':
+        return 'https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}';
+      case 'googleSatelit':
+        return 'https://mt1.google.com/vt/lyrs=s&x={x}&y={y}&z={z}';
+      case 'googleHybrid':
+        return 'https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}';
       default:
         return 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}';
     }
@@ -122,6 +138,10 @@ class _HomePageState extends State<HomePage> {
       _markerNearby = prefs.getBool('markerNearby') ?? false;
       _manual = prefs.getBool('manual') ?? false;
       _mapType = prefs.getString('mapType') ?? 'standar';
+      _accuracy = prefs.getDouble('accuracy') ?? 3;
+      _altitude = prefs.getDouble('altitude') ?? 0;
+      _speed = prefs.getDouble('speed') ?? 0;
+      _bearing = prefs.getDouble('bearing') ?? 0;
     });
   }
 
@@ -136,6 +156,10 @@ class _HomePageState extends State<HomePage> {
     await prefs.setBool('markerNearby', _markerNearby);
     await prefs.setBool('manual', _manual);
     await prefs.setString('mapType', _mapType);
+    await prefs.setDouble('accuracy', _accuracy);
+    await prefs.setDouble('altitude', _altitude);
+    await prefs.setDouble('speed', _speed);
+    await prefs.setDouble('bearing', _bearing);
   }
 
   Future<void> _goToRealLocation() async {
@@ -148,9 +172,59 @@ class _HomePageState extends State<HomePage> {
           perm == LocationPermission.deniedForever) return;
       final pos = await Geolocator.getCurrentPosition();
       final here = LatLng(pos.latitude, pos.longitude);
-      setState(() => _center = here);
-      _map.move(here, 16);
+      setState(() {
+        _center = here;
+        _realPos = here;
+      });
+      _animatedMove(here, 16);
     } catch (_) {}
+  }
+
+  void _animatedMove(LatLng dest, double zoom) {
+    final start = _map.camera.center;
+    final startZoom = _map.camera.zoom;
+    final steps = 24;
+    var i = 0;
+    void tick() {
+      i++;
+      final t = i / steps;
+      final lat = start.latitude + (dest.latitude - start.latitude) * t;
+      final lng = start.longitude + (dest.longitude - start.longitude) * t;
+      _map.move(LatLng(lat, lng), startZoom + (zoom - startZoom) * t);
+      if (i < steps) {
+        Future.delayed(const Duration(milliseconds: 16), tick);
+      }
+    }
+
+    tick();
+  }
+
+  Future<String?> _reverseGeocode(double lat, double lng) async {
+    try {
+      final client = HttpClient();
+      final req = await client.getUrl(Uri.parse(
+          'https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=$lat&lon=$lng&zoom=16&accept-language=id'));
+      req.headers.set('User-Agent', 'SimulasiGPS/1.0 (com.doctorponsl.simulasi_gps)');
+      final resp = await req.close().timeout(const Duration(seconds: 8));
+      final body = await resp.transform(utf8.decoder).join();
+      client.close();
+      final j = jsonDecode(body) as Map<String, dynamic>;
+      final addr = j['address'] as Map<String, dynamic>?;
+      if (addr != null) {
+        final parts = <String>[
+          if (addr['road'] != null) addr['road'] as String,
+          if (addr['village'] != null) addr['village'] as String,
+          if (addr['suburb'] != null) addr['suburb'] as String,
+          if (addr['city'] != null) addr['city'] as String,
+          if (addr['town'] != null) addr['town'] as String,
+          if (addr['county'] != null) addr['county'] as String,
+        ];
+        if (parts.isNotEmpty) return parts.take(3).join(', ');
+      }
+      return j['display_name'] as String?;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> _play(LatLng point) async {
@@ -158,6 +232,11 @@ class _HomePageState extends State<HomePage> {
       await _channel.invokeMethod('startMock', {
         'lat': point.latitude,
         'lng': point.longitude,
+        'fused': _fused,
+        'accuracy': _manual ? _accuracy : 3.0,
+        'altitude': _manual ? _altitude : 0.0,
+        'speed': _manual ? _speed : 0.0,
+        'bearing': _manual ? _bearing : 0.0,
       });
       setState(() {
         _playing = true;
@@ -175,6 +254,11 @@ class _HomePageState extends State<HomePage> {
     _toast('Simulasi lokasi berhenti');
   }
 
+  String _fmtDate(DateTime d) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${d.year}-${two(d.month)}-${two(d.day)} ${two(d.hour)}:${two(d.minute)}:${two(d.second)}';
+  }
+
   void _toast(String msg) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
@@ -183,14 +267,26 @@ class _HomePageState extends State<HomePage> {
   void _showLocationInfo(LatLng point,
       {SavedLocation? existing, bool fromHistory = false}) {
     final nameCtrl = TextEditingController(text: existing?.name ?? '');
+    if (existing == null) {
+      _reverseGeocode(point.latitude, point.longitude).then((name) {
+        if (name != null && nameCtrl.text.isEmpty) nameCtrl.text = name;
+      });
+    }
     final latCtrl =
         TextEditingController(text: point.latitude.toStringAsFixed(7));
     final lngCtrl =
         TextEditingController(text: point.longitude.toStringAsFixed(7));
 
-    showDialog(
+    showGeneralDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
+      barrierDismissible: true,
+      barrierLabel: 'Location Info',
+      transitionDuration: const Duration(milliseconds: 260),
+      transitionBuilder: (ctx, anim, _, child) => ScaleTransition(
+        scale: CurvedAnimation(parent: anim, curve: Curves.easeOutBack),
+        child: FadeTransition(opacity: anim, child: child),
+      ),
+      pageBuilder: (ctx, _, __) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
         title: const Text('∞ Location Info ∞',
             textAlign: TextAlign.center,
@@ -210,7 +306,8 @@ class _HomePageState extends State<HomePage> {
             ],
           ),
         ),
-        actionsAlignment: MainAxisAlignment.center,
+        actionsAlignment: MainAxisAlignment.spaceEvenly,
+        actionsPadding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
         actions: [
           if (existing != null)
             _dialogButton('DELETE', () {
@@ -221,6 +318,7 @@ class _HomePageState extends State<HomePage> {
               _save();
               Navigator.pop(ctx);
             }),
+          const SizedBox(width: 10),
           _dialogButton(existing == null ? 'SAVE' : 'UPDATE', () {
             final lat = double.tryParse(latCtrl.text) ?? point.latitude;
             final lng = double.tryParse(lngCtrl.text) ?? point.longitude;
@@ -245,6 +343,7 @@ class _HomePageState extends State<HomePage> {
             Navigator.pop(ctx);
             _toast('Tersimpan');
           }),
+          const SizedBox(width: 10),
           _dialogButton('PLAY', () {
             final lat = double.tryParse(latCtrl.text) ?? point.latitude;
             final lng = double.tryParse(lngCtrl.text) ?? point.longitude;
@@ -307,7 +406,7 @@ class _HomePageState extends State<HomePage> {
       style: ElevatedButton.styleFrom(
         backgroundColor: _navy,
         foregroundColor: Colors.white,
-        padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 14),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       ),
       child: Text(label, style: const TextStyle(fontWeight: FontWeight.bold)),
@@ -321,7 +420,8 @@ class _HomePageState extends State<HomePage> {
       shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
       builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheet) => Padding(
+        builder: (ctx, setSheet) => SingleChildScrollView(
+          child: Padding(
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -331,7 +431,7 @@ class _HomePageState extends State<HomePage> {
                     const EdgeInsets.symmetric(horizontal: 22, vertical: 10),
                 decoration: BoxDecoration(
                   color: _navy,
-                  borderRadius: BorderRadius.circular(0),
+                  borderRadius: BorderRadius.circular(24),
                 ),
                 child: const Row(
                   mainAxisSize: MainAxisSize.min,
@@ -347,23 +447,69 @@ class _HomePageState extends State<HomePage> {
                 ),
               ),
               const SizedBox(height: 18),
-              _setupRow(Icons.bolt, 'Fused Location', _fused, (v) {
+              _setupRow(
+                  Icons.bolt,
+                  'Fused Location',
+                  'Lokasi simulasi juga dikirim ke provider fused (GPS + jaringan) agar konsisten di semua aplikasi.',
+                  _fused, (v) {
                 setSheet(() => _fused = v);
                 setState(() {});
               }),
-              _setupRow(Icons.picture_in_picture_alt, 'Floating Window',
-                  _floating, (v) {
+              _setupRow(
+                  Icons.picture_in_picture_alt,
+                  'Floating Window',
+                  'Tombol melayang di atas aplikasi lain untuk kembali ke aplikasi ini. Butuh izin tampil di atas aplikasi lain.',
+                  _floating, (v) async {
                 setSheet(() => _floating = v);
                 setState(() {});
+                if (v) {
+                  final ok =
+                      await _channel.invokeMethod<bool>('showFloating');
+                  if (ok != true) {
+                    _toast('Izinkan tampil di atas aplikasi lain dulu');
+                    await _channel.invokeMethod('openOverlaySettings');
+                  }
+                } else {
+                  await _channel.invokeMethod('hideFloating');
+                }
               }),
-              _setupRow(Icons.place, 'Marker Nearby', _markerNearby, (v) {
+              _setupRow(
+                  Icons.place,
+                  'Marker Nearby',
+                  'Menampilkan penanda lokasi Favorite dan History di peta.',
+                  _markerNearby, (v) {
                 setSheet(() => _markerNearby = v);
                 setState(() {});
               }),
-              _setupRow(Icons.bar_chart, 'Manual Setup', _manual, (v) {
+              _setupRow(
+                  Icons.bar_chart,
+                  'Manual Setup',
+                  'Atur manual akurasi, ketinggian, kecepatan, dan arah yang dikirim bersama titik simulasi.',
+                  _manual, (v) {
                 setSheet(() => _manual = v);
                 setState(() {});
               }),
+              if (_manual)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 12),
+                  padding: const EdgeInsets.all(16),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFE8E8EE),
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  child: Column(
+                    children: [
+                      _manualField('Akurasi (m)', _accuracy,
+                          (v) => setSheet(() => _accuracy = v)),
+                      _manualField('Ketinggian (m)', _altitude,
+                          (v) => setSheet(() => _altitude = v)),
+                      _manualField('Kecepatan (m/s)', _speed,
+                          (v) => setSheet(() => _speed = v)),
+                      _manualField('Arah / Bearing (°)', _bearing,
+                          (v) => setSheet(() => _bearing = v)),
+                    ],
+                  ),
+                ),
               Container(
                 margin: const EdgeInsets.only(bottom: 12),
                 padding: const EdgeInsets.all(16),
@@ -448,13 +594,38 @@ class _HomePageState extends State<HomePage> {
               ),
             ],
           ),
+          ),
         ),
       ),
     );
   }
 
-  Widget _setupRow(
-      IconData icon, String label, bool value, ValueChanged<bool> onChanged) {
+  Widget _manualField(String label, double value, ValueChanged<double> onChanged) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          Expanded(
+              child: Text(label,
+                  style: const TextStyle(color: _navy, fontSize: 14))),
+          SizedBox(
+            width: 90,
+            child: TextFormField(
+              initialValue: value.toString(),
+              keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true, signed: true),
+              textAlign: TextAlign.right,
+              decoration: const InputDecoration(isDense: true),
+              onChanged: (t) => onChanged(double.tryParse(t) ?? value),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _setupRow(IconData icon, String label, String description, bool value,
+      ValueChanged<bool> onChanged) {
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
@@ -467,9 +638,20 @@ class _HomePageState extends State<HomePage> {
           Icon(icon, color: _navy),
           const SizedBox(width: 14),
           Expanded(
-            child: Text(label,
-                style: const TextStyle(
-                    color: _navy, fontWeight: FontWeight.bold, fontSize: 16)),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(label,
+                    style: const TextStyle(
+                        color: _navy,
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16)),
+                const SizedBox(height: 2),
+                Text(description,
+                    style:
+                        const TextStyle(color: Colors.black54, fontSize: 12)),
+              ],
+            ),
           ),
           Switch(
             value: value,
@@ -500,7 +682,7 @@ class _HomePageState extends State<HomePage> {
               padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 10),
               decoration: BoxDecoration(
                 color: _dark,
-                borderRadius: BorderRadius.circular(0),
+                borderRadius: BorderRadius.circular(24),
               ),
               child: Text(
                 favorites
@@ -531,7 +713,7 @@ class _HomePageState extends State<HomePage> {
                           child: InkWell(
                             onTap: () {
                               Navigator.pop(ctx);
-                              _map.move(LatLng(item.lat, item.lng), 16);
+                              _animatedMove(LatLng(item.lat, item.lng), 16);
                               _showLocationInfo(LatLng(item.lat, item.lng),
                                   existing: item,
                                   fromHistory: !favorites);
@@ -552,7 +734,7 @@ class _HomePageState extends State<HomePage> {
                                     style: const TextStyle(
                                         color: Colors.white70, fontSize: 15)),
                                 if (item.date != null)
-                                  Text('History Date : ${item.date}',
+                                  Text('History Date : ${_fmtDate(item.date!)}',
                                       style: const TextStyle(
                                           color: Colors.white70, fontSize: 15)),
                               ],
@@ -598,6 +780,43 @@ class _HomePageState extends State<HomePage> {
                       'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
                   userAgentPackageName: 'com.doctorponsl.simulasi_gps',
                 ),
+              if (_markerNearby)
+                MarkerLayer(markers: [
+                  for (final f in _favorites)
+                    Marker(
+                      point: LatLng(f.lat, f.lng),
+                      width: 34,
+                      height: 34,
+                      child: const Icon(Icons.star,
+                          color: Colors.amber, size: 34),
+                    ),
+                  for (final h in _history.take(20))
+                    Marker(
+                      point: LatLng(h.lat, h.lng),
+                      width: 28,
+                      height: 28,
+                      child: const Icon(Icons.history,
+                          color: Colors.deepPurple, size: 28),
+                    ),
+                ]),
+              if (_realPos != null)
+                MarkerLayer(markers: [
+                  Marker(
+                    point: _realPos!,
+                    width: 22,
+                    height: 22,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1A73E8),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.white, width: 3),
+                        boxShadow: const [
+                          BoxShadow(color: Colors.black38, blurRadius: 4)
+                        ],
+                      ),
+                    ),
+                  ),
+                ]),
               if (_picked != null)
                 MarkerLayer(markers: [
                   Marker(
