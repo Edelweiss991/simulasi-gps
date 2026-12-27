@@ -7,9 +7,29 @@ import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 class MainActivity : FlutterActivity() {
     private val channel = "simulasi_gps/mock"
+
+    companion object {
+        // Deteksi HP root (untuk jalur tanpa Opsi Pengembang)
+        fun isRooted(): Boolean {
+            val suPaths = listOf(
+                "/system/bin/su", "/system/xbin/su",
+                "/sbin/su", "/system/su"
+            )
+            if (suPaths.any { File(it).exists() }) return true
+            return try {
+                val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
+                val out = p.inputStream.bufferedReader().readText()
+                p.waitFor()
+                out.contains("uid=")
+            } catch (e: Exception) {
+                false
+            }
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -29,6 +49,7 @@ class MainActivity : FlutterActivity() {
                             putExtra("speed", (call.argument<Double>("speed") ?: 0.0).toFloat())
                             putExtra("bearing", (call.argument<Double>("bearing") ?: 0.0).toFloat())
                             putExtra("jitter", call.argument<Double>("jitter") ?: 0.0)
+                            putExtra("rooted", isRooted())
                         }
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                             startForegroundService(intent)
@@ -103,6 +124,7 @@ class MainActivity : FlutterActivity() {
                             result.success(false)
                         }
                     }
+                    "isRooted" -> result.success(isRooted())
                     else -> result.notImplemented()
                 }
             }
