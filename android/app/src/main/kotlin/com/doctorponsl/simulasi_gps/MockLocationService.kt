@@ -16,9 +16,12 @@ import android.os.Looper
 import android.os.SystemClock
 
 /**
- * Layanan mock location standar Android (test provider).
- * Aplikasi ini harus dipilih sebagai "Aplikasi lokasi palsu"
- * di Opsi Pengembang agar berfungsi.
+ * Layanan mock location.
+ * - HP rooted + services.jar dipatch (Smali Patcher): test provider
+ *   langsung jalan TANPA perlu pilih "Aplikasi lokasi palsu"
+ *   di Opsi Pengembang.
+ * - HP non-root: tetap pakai cara standar (pilih app ini di
+ *   Opsi Pengembang).
  */
 class MockLocationService : Service() {
 
@@ -31,6 +34,23 @@ class MockLocationService : Service() {
             LocationManager.NETWORK_PROVIDER,
             LocationManager.FUSED_PROVIDER
         )
+
+        // Deteksi root (fallback kalau flag dari MainActivity tidak dikirim)
+        fun isRooted(): Boolean {
+            val suPaths = listOf(
+                "/system/bin/su", "/system/xbin/su",
+                "/sbin/su", "/system/su"
+            )
+            if (suPaths.any { java.io.File(it).exists() }) return true
+            return try {
+                val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "id"))
+                val out = p.inputStream.bufferedReader().readText()
+                p.waitFor()
+                out.contains("uid=")
+            } catch (e: Exception) {
+                false
+            }
+        }
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -43,6 +63,7 @@ class MockLocationService : Service() {
     private var speed = 0f
     private var bearing = 0f
     private var jitterMeters = 0.0
+    private var rooted = false
 
     private val providers: List<String>
         get() = if (useFused) ALL_PROVIDERS
@@ -69,6 +90,7 @@ class MockLocationService : Service() {
                 speed = intent.getFloatExtra("speed", 0f)
                 bearing = intent.getFloatExtra("bearing", 0f)
                 jitterMeters = intent.getDoubleExtra("jitter", 0.0)
+                rooted = intent.getBooleanExtra("rooted", false) || MainActivity.isRooted()
                 startForeground(1, buildNotification())
                 setupProviders()
                 if (!running) {
@@ -90,29 +112,39 @@ class MockLocationService : Service() {
     private fun setupProviders() {
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         for (provider in providers) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    lm.addTestProvider(
-                        provider,
-                        false, false, false, false, true, true, true,
-                        ProviderProperties.POWER_USAGE_LOW,
-                        ProviderProperties.ACCURACY_FINE
-                    )
-                } else {
-                    @Suppress("DEPRECATION")
-                    lm.addTestProvider(
-                        provider, false, false, false, false, true, true, true, 0, 5
-                    )
-                }
-            } catch (e: IllegalArgumentException) {
-                // Provider sudah ada, lanjut.
-            } catch (e: SecurityException) {
-                // Belum dipilih sebagai aplikasi lokasi palsu.
+            addProvider(lm, provider, 0)
+        }
+    }
+
+    private fun addProvider(lm: LocationManager, provider: String, attempt: Int) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                lm.addTestProvider(
+                    provider,
+                    false, false, false, false, true, true, true,
+                    ProviderProperties.POWER_USAGE_LOW,
+                    ProviderProperties.ACCURACY_FINE
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                lm.addTestProvider(
+                    provider, false, false, false, false, true, true, true, 0, 5
+                )
             }
-            try {
-                lm.setTestProviderEnabled(provider, true)
-            } catch (e: Exception) {
+        } catch (e: IllegalArgumentException) {
+            // Provider sudah terdaftar, lanjut.
+        } catch (e: SecurityException) {
+            // HP rooted + services.jar dipatch: cek ulang beberapa kali,
+            // patch biasanya sudah allow tanpa perlu Opsi Pengembang.
+            if (rooted && attempt < 3) {
+                handler.postDelayed({ addProvider(lm, provider, attempt + 1) }, 500)
+                return
             }
+            return
+        }
+        try {
+            lm.setTestProviderEnabled(provider, true)
+        } catch (e: Exception) {
         }
     }
 
@@ -141,6 +173,8 @@ class MockLocationService : Service() {
             try {
                 lm.setTestProviderLocation(provider, loc)
             } catch (e: Exception) {
+                // Coba daftarkan ulang provider kalau unexpectedly hilang
+                if (rooted) addProvider(lm, provider, 0)
             }
         }
     }
