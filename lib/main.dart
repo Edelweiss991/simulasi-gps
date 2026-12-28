@@ -484,7 +484,7 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _play(LatLng point) async {
+  Future<void> _play(LatLng point, {double? speed, double? bearing}) async {
     try {
       await _channel.invokeMethod('startMock', {
         'lat': point.latitude,
@@ -492,8 +492,8 @@ class _HomePageState extends State<HomePage> {
         'fused': _fused,
         'accuracy': _manual ? _accuracy : 3.0,
         'altitude': _manual ? _altitude : 0.0,
-        'speed': _manual ? _speed : 0.0,
-        'bearing': _manual ? _bearing : 0.0,
+        'speed': speed ?? (_manual ? _speed : 0.0),
+        'bearing': bearing ?? (_manual ? _bearing : 0.0),
         'jitter': _jitter ? _jitterRadius : 0.0,
       });
       setState(() {
@@ -517,6 +517,43 @@ class _HomePageState extends State<HomePage> {
   String _fmtDate(DateTime d) {
     String two(int n) => n.toString().padLeft(2, '0');
     return '${d.year}-${two(d.month)}-${two(d.day)} ${two(d.hour)}:${two(d.minute)}:${two(d.second)}';
+  }
+
+  String _xmlEscape(String s) => s
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;');
+
+  /// GPX 1.1 dari daftar lokasi (waypoints).
+  String _gpxOf(List<SavedLocation> items) {
+    final sb = StringBuffer()
+      ..writeln('<?xml version="1.0" encoding="UTF-8"?>')
+      ..writeln('<gpx version="1.1" creator="Simulasi GPS" '
+          'xmlns="http://www.topografix.com/GPX/1/1">');
+    for (final l in items) {
+      sb.writeln('  <wpt lat="${l.lat}" lon="${l.lng}">');
+      sb.writeln('    <name>${_xmlEscape(l.name)}</name>');
+      if (l.date != null) {
+        sb.writeln('    <time>${l.date!.toIso8601String()}</time>');
+      }
+      sb.writeln('  </wpt>');
+    }
+    sb.writeln('</gpx>');
+    return sb.toString();
+  }
+
+  Future<void> _exportGpx(List<SavedLocation> items, bool favorites) async {
+    if (items.isEmpty) {
+      _toast('Belum ada lokasi untuk diekspor');
+      return;
+    }
+    final ok = await _channel.invokeMethod<bool>('shareText', {
+      'text': _gpxOf(items),
+      'subject': favorites
+          ? 'Favorite Simulasi GPS'
+          : 'History Simulasi GPS',
+    });
+    if (ok != true) _toast('Gagal membuka pembagi file');
   }
 
   void _toast(String msg) {
@@ -559,6 +596,17 @@ class _HomePageState extends State<HomePage> {
     return 2 * r * asin(sqrt(h));
   }
 
+  /// Bearing awal (derajat, 0-360) dari titik a ke titik b.
+  double _bearingDeg(LatLng a, LatLng b) {
+    final lat1 = a.latitude * pi / 180;
+    final lat2 = b.latitude * pi / 180;
+    final dLng = (b.longitude - a.longitude) * pi / 180;
+    final y = sin(dLng) * cos(lat2);
+    final x = cos(lat1) * sin(lat2) -
+        sin(lat1) * cos(lat2) * cos(dLng);
+    return (atan2(y, x) * 180 / pi + 360) % 360;
+  }
+
   void _playRoute() {
     if (_waypoints.length < 2) {
       _toast('Tandai minimal 2 titik rute dulu');
@@ -572,7 +620,9 @@ class _HomePageState extends State<HomePage> {
       _routePlaying = true;
       _picked = _waypoints.first;
     });
-    _play(_waypoints.first);
+    _play(_waypoints.first,
+        speed: speedMs,
+        bearing: _bearingDeg(_waypoints[0], _waypoints[1]));
     _routeTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
       if (segment >= _waypoints.length - 1) {
         timer.cancel();
@@ -583,13 +633,18 @@ class _HomePageState extends State<HomePage> {
       final a = _waypoints[segment];
       final b = _waypoints[segment + 1];
       final segLen = _distanceMeters(a, b);
+      final segBearing = _bearingDeg(a, b);
       travelled += speedMs;
       if (travelled >= segLen) {
         segment++;
         travelled = 0;
         if (segment < _waypoints.length) {
           setState(() => _picked = _waypoints[segment]);
-          _play(_waypoints[segment]);
+          _play(_waypoints[segment],
+              speed: speedMs,
+              bearing: segment < _waypoints.length - 1
+                  ? _bearingDeg(_waypoints[segment], _waypoints[segment + 1])
+                  : segBearing);
           _animatedMove(_waypoints[segment], _map.camera.zoom);
         }
         return;
@@ -600,7 +655,7 @@ class _HomePageState extends State<HomePage> {
         a.longitude + (b.longitude - a.longitude) * t,
       );
       setState(() => _picked = pos);
-      _play(pos);
+      _play(pos, speed: speedMs, bearing: segBearing);
     });
   }
 
@@ -1103,6 +1158,44 @@ class _HomePageState extends State<HomePage> {
                     fontWeight: FontWeight.bold,
                     fontSize: 17),
               ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () => _exportGpx(items, favorites),
+                    icon: const Icon(Icons.file_download,
+                        color: _navy, size: 20),
+                    label: const Text('Ekspor GPX',
+                        style: TextStyle(
+                            color: _navy, fontWeight: FontWeight.bold)),
+                    style: OutlinedButton.styleFrom(
+                        side: const BorderSide(color: _navy)),
+                  ),
+                ),
+                if (!favorites) ...[
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () {
+                        setState(() => _history.clear());
+                        _save();
+                        Navigator.pop(ctx);
+                        _toast('History dibersihkan');
+                      },
+                      icon: const Icon(Icons.delete_outline,
+                          color: Colors.redAccent, size: 20),
+                      label: const Text('Bersihkan',
+                          style: TextStyle(
+                              color: Colors.redAccent,
+                              fontWeight: FontWeight.bold)),
+                      style: OutlinedButton.styleFrom(
+                          side: const BorderSide(color: Colors.redAccent)),
+                    ),
+                  ),
+                ],
+              ],
             ),
             const SizedBox(height: 12),
             Expanded(

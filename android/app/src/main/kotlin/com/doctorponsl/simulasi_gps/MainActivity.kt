@@ -110,6 +110,21 @@ class MainActivity : FlutterActivity() {
                             result.success(false)
                         }
                     }
+                    "shareText" -> {
+                        val text = call.argument<String>("text") ?: ""
+                        val subject = call.argument<String>("subject") ?: "Simulasi GPS"
+                        try {
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, text)
+                                putExtra(Intent.EXTRA_SUBJECT, subject)
+                            }
+                            startActivity(Intent.createChooser(send, "Bagikan GPX"))
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
                     "getAndroidId" -> {
                         val id = Settings.Secure.getString(
                             contentResolver, Settings.Secure.ANDROID_ID
